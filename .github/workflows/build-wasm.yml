@@ -1,0 +1,87 @@
+name: Build WASM
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag to publish assets to'
+        required: false
+        default: 'wasm-latest'
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust wasm32 target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Detect wasm-bindgen version from Cargo.lock
+        id: wbg
+        run: |
+          VER=$(python3 -c '
+          import re
+          text = open("engine/Cargo.lock", encoding="utf-8").read()
+          m = re.search(r"name = \"wasm-bindgen\"\s+version = \"([^\"]+)\"", text)
+          assert m, "wasm-bindgen not found in Cargo.lock"
+          print(m.group(1))
+          ')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          echo "Detected wasm-bindgen version: $VER"
+
+      - name: Install wasm-bindgen-cli
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@${{ steps.wbg.outputs.version }}
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+
+      - name: Build WASM and web editor
+        run: |
+          chmod +x web/build.sh
+          bash web/build.sh
+          ls -lh web/pkg web/dist
+
+      - name: Package bundle zip
+        run: |
+          mkdir -p release-assets
+          cp web/pkg/ezpzxdw_wasm_bg.wasm release-assets/
+          cp web/pkg/ezpzxdw_wasm.js release-assets/
+          cp web/dist/ezpzxdw-editor.html release-assets/
+          cp web/dist/ezpzxdw-editor.en.html release-assets/
+          cp web/dist/ezpzxdw-editor.embed.html release-assets/
+          (cd web && zip -r ../release-assets/ezpzfile-xdw-wasm-bundle.zip pkg dist)
+          ls -lh release-assets
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ezpzfile-xdw-wasm
+          path: |
+            web/pkg/
+            web/dist/
+            release-assets/ezpzfile-xdw-wasm-bundle.zip
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag || 'wasm-latest' }}
+        run: |
+          COMMIT_SHA=$(git rev-parse --short HEAD)
+          NOTES="Automated WASM build from commit \`${COMMIT_SHA}\`."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "WASM Build (${TAG})" \
+              --notes "$NOTES"
+          fi
